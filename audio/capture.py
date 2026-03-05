@@ -20,6 +20,12 @@ from config import (
     AUDIO_SAMPLE_RATE,
     AUDIO_CHANNELS,
     AUDIO_DTYPE,
+    LOOPBACK_AGC_ATTACK,
+    LOOPBACK_AGC_ENABLED,
+    LOOPBACK_AGC_MAX_GAIN,
+    LOOPBACK_AGC_MIN_GAIN,
+    LOOPBACK_AGC_NOISE_FLOOR,
+    LOOPBACK_AGC_TARGET_RMS,
 )
 
 logger = logging.getLogger(__name__)
@@ -158,6 +164,11 @@ class AudioCapture:
         self._lock = threading.Lock()
         self._native_rate: Optional[int] = None
         self._loopback_channels: Optional[int] = None
+        # Loopback diagnostics
+        self._loopback_chunk_count = 0
+        self._loopback_silence_streak = 0
+        self._loopback_silence_warned = False
+        self._loopback_agc_gain = 1.0
 
     def _audio_callback(self, indata: np.ndarray, frames: int, time_info, status):
         """sounddevice callback for microphone capture."""
@@ -168,20 +179,38 @@ class AudioCapture:
                 audio_chunk = np.mean(indata, axis=1).astype(np.float32)
             else:
                 audio_chunk = indata.copy().flatten().astype(np.float32)
-            self.output_queue.put(audio_chunk)
+            try:
+                self.output_queue.put_nowait(audio_chunk)
+            except Exception:
+                pass  # Drop chunk rather than blocking the audio callback
 
     @staticmethod
     def _resample(audio: np.ndarray, from_rate: int, to_rate: int) -> np.ndarray:
-        """Simple linear interpolation resample."""
+        """Resample audio with proper anti-aliasing filter.
+
+        CRITICAL: Simple linear interpolation (np.interp) must NOT be used for
+        downsampling audio.  Without an anti-aliasing low-pass filter,
+        frequencies above the new Nyquist (to_rate / 2) fold back into the
+        audible range as noise, completely destroying the speech signal.
+
+        We use scipy.signal.resample_poly which applies a polyphase FIR
+        anti-aliasing filter automatically.
+        """
         if from_rate == to_rate:
             return audio
-        ratio = to_rate / from_rate
-        old_length = len(audio)
-        new_length = int(old_length * ratio)
-        if new_length == 0:
+        if len(audio) == 0:
             return audio
-        old_indices = np.linspace(0, old_length - 1, new_length)
-        return np.interp(old_indices, np.arange(old_length), audio).astype(np.float32)
+
+        from math import gcd
+        from scipy.signal import resample_poly
+
+        # resample_poly(x, up, down) — e.g. 48000→16000 = up=1, down=3
+        g = gcd(from_rate, to_rate)
+        up = to_rate // g
+        down = from_rate // g
+
+        resampled = resample_poly(audio.astype(np.float32), up, down)
+        return resampled.astype(np.float32)
 
     def start(self):
         """Start capturing audio."""
@@ -226,6 +255,7 @@ class AudioCapture:
         import pyaudiowpatch as pyaudio
 
         self._pyaudio = pyaudio.PyAudio()
+        self._loopback_agc_gain = 1.0
 
         # Get device info
         dev_info = self._pyaudio.get_device_info_by_index(self.device)
@@ -260,8 +290,52 @@ class AudioCapture:
                 if getattr(self, '_native_rate', None) and self._native_rate != AUDIO_SAMPLE_RATE:
                     audio = self._resample(audio, self._native_rate, AUDIO_SAMPLE_RATE)
 
-                # We don't log every chunk here to avoid callback slowdowns
-                self.output_queue.put(audio)
+                raw_rms = float(np.sqrt(np.mean(np.square(audio)))) if len(audio) > 0 else 0.0
+                raw_peak = float(np.max(np.abs(audio))) if len(audio) > 0 else 0.0
+
+                if LOOPBACK_AGC_ENABLED and len(audio) > 0:
+                    if raw_rms >= LOOPBACK_AGC_NOISE_FLOOR:
+                        desired_gain = LOOPBACK_AGC_TARGET_RMS / max(raw_rms, 1e-8)
+                    else:
+                        # Keep gain stable on near-silent input to avoid pumping noise.
+                        desired_gain = self._loopback_agc_gain
+                    desired_gain = float(np.clip(desired_gain, LOOPBACK_AGC_MIN_GAIN, LOOPBACK_AGC_MAX_GAIN))
+                    self._loopback_agc_gain += float(LOOPBACK_AGC_ATTACK) * (desired_gain - self._loopback_agc_gain)
+                    audio = np.clip(audio * self._loopback_agc_gain, -1.0, 1.0).astype(np.float32, copy=False)
+
+                chunk_rms = float(np.sqrt(np.mean(np.square(audio)))) if len(audio) > 0 else 0.0
+                chunk_peak = float(np.max(np.abs(audio))) if len(audio) > 0 else 0.0
+
+                # ── Startup diagnostics ──
+                self._loopback_chunk_count += 1
+
+                if self._loopback_chunk_count <= 15:
+                    logger.info(
+                        f"Loopback diag chunk #{self._loopback_chunk_count}: "
+                        f"samples={len(audio)}, rms={chunk_rms:.6f}, "
+                        f"max={chunk_peak:.6f}, raw_rms={raw_rms:.6f}, raw_peak={raw_peak:.6f}, "
+                        f"agc_gain={self._loopback_agc_gain:.2f}"
+                    )
+
+                # Silence streak detection
+                if chunk_rms < 0.0005:
+                    self._loopback_silence_streak += 1
+                    if self._loopback_silence_streak >= 50 and not self._loopback_silence_warned:
+                        self._loopback_silence_warned = True
+                        logger.warning(
+                            "WASAPI loopback: 50+ consecutive near-silent chunks detected. "
+                            "Check that system audio is playing and the correct device is selected."
+                        )
+                else:
+                    self._loopback_silence_streak = 0
+                    if self._loopback_silence_warned:
+                        self._loopback_silence_warned = False
+                        logger.info("WASAPI loopback: audio signal recovered.")
+
+                try:
+                    self.output_queue.put_nowait(audio)
+                except Exception:
+                    pass  # Drop chunk rather than blocking the audio callback
             except Exception as e:
                 logger.warning(f"Loopback callback error: {e}")
 

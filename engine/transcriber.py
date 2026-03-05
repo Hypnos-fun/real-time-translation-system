@@ -91,7 +91,14 @@ class WhisperTranscriber:
         elapsed = time.time() - start
         logger.info(f"Whisper model loaded in {elapsed:.1f}s")
 
-    def transcribe(self, audio: np.ndarray) -> Optional[str]:
+    def transcribe(
+        self,
+        audio: np.ndarray,
+        beam_size: Optional[int] = None,
+        condition_on_previous_text: bool = True,
+        initial_prompt: Optional[str] = None,
+        chunk_length: Optional[int] = None,
+    ) -> Optional[str]:
         """
         Transcribe audio to English text.
         
@@ -114,9 +121,12 @@ class WhisperTranscriber:
             segments, info = self._model.transcribe(
                 audio,
                 language=self._source_lang,
-                beam_size=WHISPER_BEAM_SIZE,
+                beam_size=beam_size if beam_size is not None else WHISPER_BEAM_SIZE,
                 vad_filter=False,  # We already do VAD upstream
                 without_timestamps=True,
+                condition_on_previous_text=condition_on_previous_text,
+                initial_prompt=initial_prompt,
+                chunk_length=chunk_length,
             )
 
             # Collect all segment texts

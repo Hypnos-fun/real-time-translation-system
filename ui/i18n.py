@@ -1,27 +1,24 @@
-"""
-Internationalization (i18n) support for the UI.
-Provides a simple dictionary-based translation system.
-"""
+﻿"""Internationalization (i18n) support for the UI."""
 
-# Available UI languages
 LANG_EN = "English"
 LANG_ZH = "中文"
 
-# Current language state
 _current_lang = LANG_EN
 
 TRANSLATIONS = {
     LANG_EN: {
-        "app_title": "Real-Time EN → CN Translator",
+        "app_title": "Real-Time EN -> CN Translator",
         "audio_source": "Audio Source",
         "device": "Device",
         "engine_settings": "Engine Settings",
         "recognition_model": "Whisper Model",
+        "latency_profile": "Latency",
+        "vad_mode": "VAD Mode",
         "source_lang": "Spoken Lang",
         "target_lang": "Target Lang",
         "translate_engine": "Translator",
-        "start": "▶ Start",
-        "stop": "■ Stop",
+        "start": "Start",
+        "stop": "Stop",
         "listening": "Listening...",
         "stopping": "Stopping...",
         "stopped": "Stopped",
@@ -35,6 +32,10 @@ TRANSLATIONS = {
         "translate_engine_changed": "Translator switched to {engine}",
         "target_lang_changed": "Target language switched to {lang}",
         "source_lang_changed": "Spoken language switched to {lang}",
+        "latency_profile_changed": "Latency profile switched to {profile}",
+        "vad_mode_changed": "VAD mode switched to {mode}",
+        "fallback_notice": "Translator fallback: {from_engine} -> {to_engine}",
+        "profile_short": "Profile",
         "log_placeholder": "Transcriptions and translations will appear here...",
         "system": "System",
         "speaker": "Speaker",
@@ -42,38 +43,76 @@ TRANSLATIONS = {
         "overlay_placeholder": "Listening...",
         "ui_language": "UI Language",
         "app_name": "Real-Time Translator",
-        "app_subtitle": "English Voice → Chinese Subtitles  ·  Powered by Whisper AI",
-        "engine_info": "google = Online (Best Quality) · argos = Offline (Local)",
+        "app_subtitle": "English Voice -> Chinese Subtitles  |  Powered by Whisper AI",
+        "engine_info": "google = Online | argos = Offline | openai = Context-aware (optional)",
+        "engine_info_openai_disabled": "google = Online | argos = Offline | openai = Disabled (enable config + API key)",
         "realtime_transcript": "Real-Time Transcript",
-        "model_tiny_tooltip": "tiny (39M) - ⚡Fastest, Average accuracy. Good for low-end PCs",
-        "model_base_tooltip": "base (74M) - ⚡Very fast, Decent accuracy",
-        "model_small_tooltip": "small (244M) - ⚡Fast, Good accuracy (★ Recommended)",
-        "model_medium_tooltip": "medium (769M) - Normal speed, High accuracy (Requires 5GB+ VRAM)",
-        "model_large_tooltip": "large-v3 (1550M) - 🐢Slowest, Extreme accuracy (Requires 10GB+ VRAM)",
+        "runtime_metrics": "Runtime Metrics",
+        "metric_profile": "Latency Profile",
+        "metric_engine": "Active Engine",
+        "metric_stt": "STT Latency",
+        "metric_translate": "Translate Latency",
+        "metric_segment": "Segment Quality",
+        "metric_na": "--",
+        "open_settings": "Settings",
+        "back_to_main": "Back",
+        "settings_panel_title": "Settings Panel",
+        "disabled": "disabled",
+        "audio_self_check": "Audio Self-check",
+        "audio_self_check_tooltip": "Capture 3 seconds and diagnose whether input and VAD are working",
+        "self_check_running": "Running audio self-check...",
+        "self_check_fail_title": "Self-check Failed",
+        "self_check_no_device": "No audio device selected.",
+        "self_check_error": "Self-check failed: {error}",
+        "self_check_empty": "No audio frames captured in 3 seconds. Check loopback device or app audio route.",
+        "self_check_no_signal_title": "No Signal Detected",
+        "self_check_no_signal_body": "Input level is too low (avg={avg}, peak={peak}). Verify playback/output device and loopback source.",
+        "self_check_signal_title": "Signal Detected, Voice Not Triggered",
+        "self_check_signal_body": "Input exists (avg={avg}, peak={peak}) but VAD activity is low ({vad}%). Try clearer speech or adjust thresholds.",
+        "self_check_ok_title": "Audio Path Looks Good",
+        "self_check_ok_body": "Input and VAD are active (avg={avg}, peak={peak}, VAD={vad}%). If no subtitles, check language/model settings.",
+        "openai_not_ready": "OpenAI is not ready. Set OPENAI_ENABLED=True and configure OPENAI_API_KEY.",
+        "signal_status": "Input: {level}% | VAD: {vad} | Prob: {prob} | Mode: {mode}",
+        "segment_status": "Seg: {words}w/{duration}s | short-frag:{frag_ratio}% | {quality}",
+        "segment_quality_fragmented": "fragmented",
+        "segment_quality_stable": "stable",
+        "diagnosis_program": "Diagnosis: signal looks fine, segmentation may be too aggressive.",
+        "diagnosis_hardware": "Diagnosis: near-silent input, check device route/playback.",
+        "diagnosis_normal": "Diagnosis: signal and segmentation look normal.",
+        "vad_active": "active",
+        "vad_idle": "idle",
+        "model_tiny_tooltip": "tiny (39M) - Fastest, basic accuracy. Good for low-end PCs",
+        "model_base_tooltip": "base (74M) - Very fast, decent accuracy",
+        "model_small_tooltip": "small (244M) - Fast, good accuracy (recommended)",
+        "model_medium_tooltip": "medium (769M) - Slower, higher accuracy (5GB+ VRAM)",
+        "model_large_tooltip": "large-v3 (1550M) - Slowest, best accuracy (10GB+ VRAM)",
         "error": "Error",
         "chinese": "Chinese",
         "english": "English",
-        "status_listening": "🎧 Listening...",
-        "status_transcribing": "⚡ Transcribing...",
-        "status_translating": "🌐 Translating...",
-        "status_stopping": "⏹ Stopping...",
-        "status_loading_models": "⏳ Loading models...",
-        "status_loading_vad": "⏳ Loading VAD model...",
-        "status_loading_translator_google": "⏳ Loading Google translator...",
-        "status_loading_translator_argos": "⏳ Loading offline translator...",
-        "status_loading_whisper": "⏳ Loading Whisper model...",
+        "status_listening": "Listening...",
+        "status_transcribing": "Transcribing...",
+        "status_translating": "Translating...",
+        "status_stopping": "Stopping...",
+        "status_loading_models": "Loading models...",
+        "status_loading_vad": "Loading VAD model...",
+        "status_loading_translator_google": "Loading Google translator...",
+        "status_loading_translator_argos": "Loading offline translator...",
+        "status_loading_translator_openai": "Loading OpenAI translator...",
+        "status_loading_whisper": "Loading Whisper model...",
     },
     LANG_ZH: {
-        "app_title": "实时翻译器 — 英文 → 中文",
-        "audio_source": "音频源",
+        "app_title": "实时翻译器 - 英文 -> 中文",
+        "audio_source": "音频来源",
         "device": "设备",
         "engine_settings": "引擎设置",
         "recognition_model": "识别模型",
+        "latency_profile": "延迟档位",
+        "vad_mode": "VAD 模式",
         "source_lang": "识别语言",
         "target_lang": "翻译语言",
         "translate_engine": "翻译引擎",
-        "start": "▶ 开始监听",
-        "stop": "■ 停止",
+        "start": "开始",
+        "stop": "停止",
         "listening": "正在监听...",
         "stopping": "正在停止...",
         "stopped": "已停止",
@@ -87,35 +126,76 @@ TRANSLATIONS = {
         "translate_engine_changed": "已切换到 {engine} 翻译引擎",
         "target_lang_changed": "目标语言已切换为 {lang}",
         "source_lang_changed": "识别语言已切换为 {lang}",
-        "log_placeholder": "转录和翻译内容将显示在此处...",
+        "latency_profile_changed": "延迟预设已切换为 {profile}",
+        "vad_mode_changed": "VAD 模式已切换为 {mode}",
+        "fallback_notice": "翻译引擎回退: {from_engine} -> {to_engine}",
+        "profile_short": "档位",
+        "log_placeholder": "转录和翻译内容将显示在这里...",
         "system": "系统",
-        "speaker": "发音人",
+        "speaker": "说话人",
         "refresh_tooltip": "刷新设备列表",
-        "overlay_placeholder": "正在听...",
+        "overlay_placeholder": "正在监听...",
         "ui_language": "界面语言",
         "app_name": "实时翻译器",
-        "app_subtitle": "英文语音 → 中文字幕  ·  Powered by Whisper AI",
-        "engine_info": "google = 在线（质量最佳） · argos = 离线（本地运行）",
+        "app_subtitle": "英文语音 -> 中文字幕  |  Powered by Whisper AI",
+        "engine_info": "google = 在线 | argos = 离线 | openai = 上下文翻译（可选）",
+        "engine_info_openai_disabled": "google = 在线 | argos = 离线 | openai = 未启用（需配置开关和API Key）",
         "realtime_transcript": "实时转录",
-        "model_tiny_tooltip": "tiny (39M参数) - ⚡极速，精确度一般，适合低配电脑",
-        "model_base_tooltip": "base (74M参数) - ⚡很快，精确度尚可（基本够用）",
-        "model_small_tooltip": "small (244M参数) - ⚡较快，精确度良好（★强烈推荐）",
-        "model_medium_tooltip": "medium (769M参数) - 速度一般，精确度很高（需 5GB 以上显存）",
-        "model_large_tooltip": "large-v3 (1550M参数) - 🐢最慢，极度精准（需 10GB 以上显存）",
+        "runtime_metrics": "运行指标",
+        "metric_profile": "延迟档位",
+        "metric_engine": "当前引擎",
+        "metric_stt": "识别延迟",
+        "metric_translate": "翻译延迟",
+        "metric_segment": "分段质量",
+        "metric_na": "--",
+        "open_settings": "设置",
+        "back_to_main": "返回",
+        "settings_panel_title": "设置面板",
+        "disabled": "不可用",
+        "audio_self_check": "音频自检",
+        "audio_self_check_tooltip": "采集3秒音频并诊断输入与VAD是否工作",
+        "self_check_running": "正在执行音频自检...",
+        "self_check_fail_title": "自检失败",
+        "self_check_no_device": "未选择音频设备。",
+        "self_check_error": "自检失败: {error}",
+        "self_check_empty": "3秒内未采集到音频帧。请检查回采设备或播放输出路由。",
+        "self_check_no_signal_title": "未检测到有效信号",
+        "self_check_no_signal_body": "输入电平过低（均值={avg}，峰值={peak}）。请检查播放设备与回采源。",
+        "self_check_signal_title": "有信号，但语音未触发",
+        "self_check_signal_body": "已有输入（均值={avg}，峰值={peak}），但VAD活跃度较低（{vad}%）。可尝试更清晰语音或调整阈值。",
+        "self_check_ok_title": "音频链路正常",
+        "self_check_ok_body": "输入和VAD均正常（均值={avg}，峰值={peak}，VAD={vad}%）。若仍无字幕，请检查语言/模型设置。",
+        "openai_not_ready": "OpenAI 尚未可用。请设置 OPENAI_ENABLED=True 并配置 OPENAI_API_KEY。",
+        "signal_status": "输入: {level}% | VAD: {vad} | 概率: {prob} | 模式: {mode}",
+        "segment_status": "分段: {words}词/{duration}秒 | 短碎占比:{frag_ratio}% | {quality}",
+        "segment_quality_fragmented": "偏碎",
+        "segment_quality_stable": "稳定",
+        "diagnosis_program": "诊断: 信号正常，分段策略可能过于激进。",
+        "diagnosis_hardware": "诊断: 输入接近静音，请检查设备路由/播放链路。",
+        "diagnosis_normal": "诊断: 信号与分段状态正常。",
+        "vad_active": "检测中",
+        "vad_idle": "静音",
+        "model_tiny_tooltip": "tiny (39M) - 最快，精度一般，适合低配置",
+        "model_base_tooltip": "base (74M) - 很快，精度尚可",
+        "model_small_tooltip": "small (244M) - 速度与精度平衡（推荐）",
+        "model_medium_tooltip": "medium (769M) - 更高精度，速度更慢（需5GB+显存）",
+        "model_large_tooltip": "large-v3 (1550M) - 最高精度，最慢（需10GB+显存）",
         "error": "错误",
         "chinese": "中文",
         "english": "英文",
-        "status_listening": "🎧 正在监听...",
-        "status_transcribing": "⚡ 正在识别...",
-        "status_translating": "🌐 正在翻译...",
-        "status_stopping": "⏹ 正在停止...",
-        "status_loading_models": "⏳ 正在加载模型...",
-        "status_loading_vad": "⏳ 正在加载 VAD 模型...",
-        "status_loading_translator_google": "⏳ 正在加载在线翻译引擎...",
-        "status_loading_translator_argos": "⏳ 正在加载离线翻译引擎...",
-        "status_loading_whisper": "⏳ 正在加载 Whisper 模型...",
-    }
+        "status_listening": "正在监听...",
+        "status_transcribing": "正在识别...",
+        "status_translating": "正在翻译...",
+        "status_stopping": "正在停止...",
+        "status_loading_models": "正在加载模型...",
+        "status_loading_vad": "正在加载 VAD 模型...",
+        "status_loading_translator_google": "正在加载在线翻译引擎...",
+        "status_loading_translator_argos": "正在加载离线翻译引擎...",
+        "status_loading_translator_openai": "正在加载 OpenAI 翻译引擎...",
+        "status_loading_whisper": "正在加载 Whisper 模型...",
+    },
 }
+
 
 def set_language(lang: str):
     """Set the global UI language."""
@@ -123,21 +203,20 @@ def set_language(lang: str):
     if lang in TRANSLATIONS:
         _current_lang = lang
 
+
 def get_language() -> str:
     return _current_lang
 
+
 def trans(key: str, **kwargs) -> str:
-    """
-    Get translated string for the given key in the current language.
-    If kwargs are provided, formats the string with them.
-    """
+    """Get translated string for the given key in the current language."""
     lang_dict = TRANSLATIONS.get(_current_lang, TRANSLATIONS[LANG_EN])
     text = lang_dict.get(key, key)
-    
+
     if kwargs and isinstance(text, str):
         try:
             return text.format(**kwargs)
         except KeyError:
             return text
-            
+
     return text

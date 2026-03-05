@@ -2,9 +2,10 @@
 # Core STT Engine
 faster-whisper>=1.0.0
 
-# Audio Capture
+# Audio Capture & Resampling
 sounddevice>=0.4.6
 numpy>=1.24
+scipy>=1.11.0
 
 # Voice Activity Detection
 onnxruntime>=1.16.0
@@ -14,6 +15,9 @@ deep-translator>=1.11.0
 
 # Translation - Offline (Argos Translate)
 argostranslate>=1.9.0
+
+# Translation - Optional LLM (OpenAI)
+openai>=1.0.0
 
 # GUI
 PySide6>=6.6.0
