@@ -2,6 +2,10 @@
 # Core STT Engine
 faster-whisper>=1.0.0
 
+# Windows GPU runtime for faster-whisper / CTranslate2
+nvidia-cublas-cu12; platform_system == "Windows"
+nvidia-cudnn-cu12==9.*; platform_system == "Windows"
+
 # Audio Capture & Resampling
 sounddevice>=0.4.6
 numpy>=1.24

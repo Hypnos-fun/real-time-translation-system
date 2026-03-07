@@ -28,7 +28,7 @@ class TestTranslationFallbackChain(unittest.TestCase):
                 engine_preference=TRANSLATE_ENGINE_OPENAI,
             )
 
-        self.assertEqual(outcome.text, "你好")
+        self.assertEqual(outcome.text, "你好。")
         self.assertEqual(outcome.engine_used, TRANSLATE_ENGINE_GOOGLE)
         self.assertTrue(outcome.fallback_used)
         self.assertEqual(outcome.fallback_from, TRANSLATE_ENGINE_OPENAI)
@@ -37,4 +37,3 @@ class TestTranslationFallbackChain(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-

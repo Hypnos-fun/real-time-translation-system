@@ -5,6 +5,7 @@ Uses threading + Queue producer-consumer pattern with Qt signals.
 """
 
 import logging
+import re
 import threading
 import time
 from queue import Empty, Full, Queue
@@ -25,6 +26,7 @@ from config import (
     PIPELINE_ENERGY_FALLBACK_MIN_SEC,
     PIPELINE_ENERGY_FALLBACK_RMS,
     PIPELINE_FRAGMENT_HOLD_MS,
+    PIPELINE_FRAGMENT_DANGLING_MAX_DURATION_SEC,
     PIPELINE_FRAGMENT_MAX_DURATION_SEC,
     PIPELINE_FRAGMENT_MAX_WORDS,
     PIPELINE_FRAGMENT_MERGE_ENABLED,
@@ -51,6 +53,7 @@ from config import (
     VAD_MODE_DISABLED,
     VAD_MODE_HYBRID,
     VAD_MODES,
+    VAD_MAX_SEGMENT_MS,
     VAD_THRESHOLD,
     WHISPER_DEFAULT_MODEL,
     WHISPER_LANGUAGE,
@@ -95,6 +98,58 @@ NO_VAD_CONNECTOR_PHRASES = (
     "therefore",
 )
 
+LEADING_DISFLUENCY_PATTERN = re.compile(
+    r"^(?:(?:uh|um|ah|er|erm|well|okay|ok)\b[\s,.-]*)+",
+    re.IGNORECASE,
+)
+
+DANGLING_TAIL_WORDS = {
+    "a",
+    "an",
+    "and",
+    "are",
+    "as",
+    "at",
+    "because",
+    "be",
+    "been",
+    "being",
+    "but",
+    "by",
+    "can",
+    "could",
+    "did",
+    "do",
+    "does",
+    "for",
+    "from",
+    "had",
+    "has",
+    "have",
+    "if",
+    "in",
+    "into",
+    "is",
+    "kind",
+    "of",
+    "on",
+    "or",
+    "so",
+    "sort",
+    "than",
+    "that",
+    "the",
+    "then",
+    "this",
+    "to",
+    "was",
+    "were",
+    "which",
+    "while",
+    "with",
+    "would",
+}
+
 
 class TranslationPipeline(QObject):
     """
@@ -123,6 +178,7 @@ class TranslationPipeline(QObject):
     original_partial = Signal(object)    # TranscriptEvent
     subtitle_partial = Signal(object)    # TranslationEvent
     segment_finalized = Signal(object)   # TranscriptEvent (final)
+    subtitle_finalized = Signal(object)  # TranslationEvent (final)
     metrics_updated = Signal(object)     # dict
     engine_fallback = Signal(object)     # dict
 
@@ -222,10 +278,17 @@ class TranslationPipeline(QObject):
                         sample_rate=AUDIO_SAMPLE_RATE,
                         threshold=VAD_THRESHOLD,
                         min_silence_duration_ms=self._latency_profile["vad_min_silence_ms"],
+                        max_segment_duration_ms=self._latency_profile.get(
+                            "vad_max_segment_ms",
+                            VAD_MAX_SEGMENT_MS,
+                        ),
                     )
                 else:
                     self._vad.reset()
                     self._vad.set_min_silence_duration(self._latency_profile["vad_min_silence_ms"])
+                    self._vad.set_max_segment_duration(
+                        self._latency_profile.get("vad_max_segment_ms", VAD_MAX_SEGMENT_MS)
+                    )
 
             # Initialize Whisper
             self.status_changed.emit(f"Loading Whisper ({model_size})...")
@@ -278,6 +341,10 @@ class TranslationPipeline(QObject):
                 sample_rate=AUDIO_SAMPLE_RATE,
                 threshold=VAD_THRESHOLD,
                 min_silence_duration_ms=self._latency_profile["vad_min_silence_ms"],
+                max_segment_duration_ms=self._latency_profile.get(
+                    "vad_max_segment_ms",
+                    VAD_MAX_SEGMENT_MS,
+                ),
             )
         if self._vad:
             self._vad.reset()
@@ -404,6 +471,18 @@ class TranslationPipeline(QObject):
         if not self._stt_queue.empty():
             return False
         return self._audio_queue.qsize() < PIPELINE_PARTIAL_SKIP_WHEN_AUDIO_QSIZE
+
+    def _stt_beam_size(self, *, is_partial: bool) -> int:
+        if is_partial:
+            return 1
+
+        beam = max(1, int(self._latency_profile["beam_size"]))
+        if (
+            self._transcriber is not None
+            and getattr(self._transcriber, "device", None) == "cpu"
+        ):
+            return min(beam, 2)
+        return beam
 
     def _shed_audio_backlog_if_needed(self):
         """Drop stale buffered chunks when the consumer is far behind real-time."""
@@ -566,6 +645,37 @@ class TranslationPipeline(QObject):
         return len(intersection) / max(len(words_a), len(words_b))
 
     @staticmethod
+    def _normalize_transcript_text(text: str) -> str:
+        normalized = " ".join(text.strip().split())
+        normalized = LEADING_DISFLUENCY_PATTERN.sub("", normalized)
+        return normalized.strip(" ,.-")
+
+    @staticmethod
+    def _last_lexical_word(text: str) -> str:
+        tokens = re.findall(r"[A-Za-z']+", text.lower())
+        return tokens[-1] if tokens else ""
+
+    @classmethod
+    def _has_dangling_tail(cls, text: str) -> bool:
+        last_word = cls._last_lexical_word(text)
+        return last_word in DANGLING_TAIL_WORDS if last_word else False
+
+    @classmethod
+    def _is_partial_readable(cls, text: str) -> bool:
+        if not text:
+            return False
+
+        normalized = cls._normalize_transcript_text(text)
+        words = normalized.split()
+        if len(words) < 3:
+            return False
+        if cls._has_dangling_tail(normalized):
+            return False
+        if normalized.endswith((".", "?", "!", ",")):
+            return True
+        return len(words) >= 5
+
+    @staticmethod
     def _should_cut_on_connector(text: str) -> bool:
         """Whether text suggests a discourse boundary for smart no-VAD segmentation."""
         if not text:
@@ -628,7 +738,7 @@ class TranslationPipeline(QObject):
         transcribe_start = time.time()
         text = self._transcriber.transcribe(
             partial_audio,
-            beam_size=max(1, int(self._latency_profile["beam_size"])),
+            beam_size=self._stt_beam_size(is_partial=True),
             condition_on_previous_text=False,
         )
         stt_elapsed_ms = (time.time() - transcribe_start) * 1000.0
@@ -637,13 +747,15 @@ class TranslationPipeline(QObject):
 
         if not text:
             return
-        text = text.strip()
+        text = self._normalize_transcript_text(text)
         if not text:
             return
 
         # Filter hallucinations
         if self._is_hallucination(text):
             logger.debug(f"Filtered hallucination partial: '{text}'")
+            return
+        if not self._is_partial_readable(text):
             return
 
         # Skip if too similar to last partial (avoids visual stutter)
@@ -730,11 +842,14 @@ class TranslationPipeline(QObject):
         """Whether a short final transcript should wait for merge with next segment."""
         if not PIPELINE_FRAGMENT_MERGE_ENABLED:
             return False
-        if not text or self._is_sentence_closed(text):
-            return False
-        if self._count_words(text) > int(PIPELINE_FRAGMENT_MAX_WORDS):
+        normalized = self._normalize_transcript_text(text)
+        if not normalized or self._is_sentence_closed(normalized):
             return False
         duration_sec = len(audio) / AUDIO_SAMPLE_RATE if isinstance(audio, np.ndarray) else 0.0
+        if self._has_dangling_tail(normalized):
+            return duration_sec <= float(PIPELINE_FRAGMENT_DANGLING_MAX_DURATION_SEC)
+        if self._count_words(normalized) > int(PIPELINE_FRAGMENT_MAX_WORDS):
+            return False
         return duration_sec <= float(PIPELINE_FRAGMENT_MAX_DURATION_SEC)
 
     def _emit_final_stt_event(
@@ -845,14 +960,14 @@ class TranslationPipeline(QObject):
                 transcribe_start = time.time()
                 text = self._transcriber.transcribe(
                     audio,
-                    beam_size=max(1, int(self._latency_profile["beam_size"])),
+                    beam_size=self._stt_beam_size(is_partial=False),
                     condition_on_previous_text=True,
                 )
                 stt_elapsed_ms = (time.time() - transcribe_start) * 1000.0
                 stt_elapsed_ms += carried_elapsed_ms
 
                 if text:
-                    text = text.strip()
+                    text = self._normalize_transcript_text(text)
 
                     if self._is_hallucination(text):
                         logger.debug(f"Filtered hallucination final: '{text}'")
@@ -1099,6 +1214,7 @@ class TranslationPipeline(QObject):
             )
 
             if is_final:
+                self.subtitle_finalized.emit(translation_event)
                 self.subtitle_ready.emit(outcome.text)  # legacy final output
             else:
                 self.subtitle_partial.emit(translation_event)
@@ -1138,6 +1254,11 @@ class TranslationPipeline(QObject):
         while not self._text_queue.empty():
             try:
                 self._text_queue.get_nowait()
+            except Empty:
+                break
+        while not self._stt_queue.empty():
+            try:
+                self._stt_queue.get_nowait()
             except Empty:
                 break
 
@@ -1204,6 +1325,9 @@ class TranslationPipeline(QObject):
 
         if reinitialize and self._vad is not None and self._vad_mode != VAD_MODE_DISABLED:
             self._vad.set_min_silence_duration(self._latency_profile["vad_min_silence_ms"])
+            self._vad.set_max_segment_duration(
+                self._latency_profile.get("vad_max_segment_ms", VAD_MAX_SEGMENT_MS)
+            )
 
         logger.info(f"Latency profile set to: {profile_name}")
 
@@ -1235,10 +1359,17 @@ class TranslationPipeline(QObject):
                     sample_rate=AUDIO_SAMPLE_RATE,
                     threshold=VAD_THRESHOLD,
                     min_silence_duration_ms=self._latency_profile["vad_min_silence_ms"],
+                    max_segment_duration_ms=self._latency_profile.get(
+                        "vad_max_segment_ms",
+                        VAD_MAX_SEGMENT_MS,
+                    ),
                 )
             elif self._vad is not None:
                 self._vad.reset()
                 self._vad.set_min_silence_duration(self._latency_profile["vad_min_silence_ms"])
+                self._vad.set_max_segment_duration(
+                    self._latency_profile.get("vad_max_segment_ms", VAD_MAX_SEGMENT_MS)
+                )
 
         logger.info(f"VAD mode set to: {mode}")
 

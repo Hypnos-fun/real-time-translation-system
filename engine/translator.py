@@ -1,32 +1,75 @@
 """
-Translation Engine Module
+Translation engine module.
+
 Supports online (Google/OpenAI) and offline (Argos) backends with
-fallback chaining and context-aware translation.
+fallback chaining and light subtitle-oriented readability polishing.
 """
 
 import logging
 import os
+import re
 import threading
 import time
 from collections import deque
 from typing import Optional
 
 from config import (
-    TRANSLATE_ENGINE_GOOGLE,
-    TRANSLATE_ENGINE_ARGOS,
-    TRANSLATE_ENGINE_OPENAI,
-    TRANSLATE_DEFAULT_ENGINE,
-    TARGET_LANGUAGES,
-    TARGET_LANG_DEFAULT,
     CONTEXT_WINDOW_SIZE,
     OPENAI_ENABLED,
+    OPENAI_MAX_CONTEXT_CHARS,
     OPENAI_MODEL,
     OPENAI_TIMEOUT_SEC,
-    OPENAI_MAX_CONTEXT_CHARS,
+    TARGET_LANGUAGES,
+    TARGET_LANG_DEFAULT,
+    TRANSLATE_DEFAULT_ENGINE,
+    TRANSLATE_ENGINE_ARGOS,
+    TRANSLATE_ENGINE_GOOGLE,
+    TRANSLATE_ENGINE_OPENAI,
 )
 from engine.types import TranslationOutcome
 
 logger = logging.getLogger(__name__)
+
+LEADING_FILLER_PATTERN = re.compile(
+    r"^(?:(?:uh|um|ah|er|erm|well|okay|ok|you know|i mean)\b[\s,.-]*)+",
+    re.IGNORECASE,
+)
+
+QUESTION_START_WORDS = {
+    "who",
+    "what",
+    "when",
+    "where",
+    "why",
+    "how",
+    "do",
+    "does",
+    "did",
+    "is",
+    "are",
+    "was",
+    "were",
+    "can",
+    "could",
+    "would",
+    "will",
+    "have",
+    "has",
+    "had",
+}
+
+CHINESE_FILLER_PREFIXES = (
+    "\u55ef\uff0c",
+    "\u55ef",
+    "\u5443\uff0c",
+    "\u5443",
+    "\u90a3\u4e2a\uff0c",
+    "\u90a3\u4e2a",
+    "\u4f60\u77e5\u9053\uff0c",
+    "\u6211\u662f\u8bf4\uff0c",
+    "\u597d\u5427\uff0c",
+    "\u597d\u5427",
+)
 
 
 def _normalize_argos_code(code: Optional[str]) -> str:
@@ -37,7 +80,7 @@ def _normalize_argos_code(code: Optional[str]) -> str:
 
 
 def is_openai_available() -> bool:
-    """Whether OpenAI translator can be enabled right now."""
+    """Whether the OpenAI translator can be enabled right now."""
     if not OPENAI_ENABLED:
         return False
     if not os.getenv("OPENAI_API_KEY"):
@@ -52,12 +95,12 @@ def is_openai_available() -> bool:
 class TextTranslator:
     """
     Multi-engine text translator with fallback support.
-    
+
     Backends:
-    - 'google': deep-translator (GoogleTranslator), requires internet
-    - 'argos': argostranslate, fully offline
-    - 'openai': OpenAI API (optional)
-    
+    - google: deep-translator (GoogleTranslator), requires internet
+    - argos: argostranslate, fully offline
+    - openai: OpenAI API (optional)
+
     Thread-safe via a lock because it is used by a background worker thread.
     """
 
@@ -79,7 +122,6 @@ class TextTranslator:
         self._openai_client = None
         self._openai_ready = False
 
-        # Resolve language codes
         codes = TARGET_LANGUAGES.get(target_lang, ("zh-CN", "zh"))
         self._google_target = codes[0]
         self._argos_target = codes[1]
@@ -111,19 +153,20 @@ class TextTranslator:
         """Initialize Google Translate backend."""
         try:
             from deep_translator import GoogleTranslator
+
             self._google_translator = GoogleTranslator(
-                source="auto",  # Google automatically detects any source language
+                source="auto",
                 target=self._google_target,
             )
             self._translator = self._google_translator
             self._engine_name = TRANSLATE_ENGINE_GOOGLE
-            logger.info(f"Google Translate initialized: auto → {self._google_target}")
+            logger.info("Google Translate initialized: auto -> %s", self._google_target)
         except ImportError:
             logger.error("deep-translator not installed. Run: pip install deep-translator")
             raise
 
     def _resolve_argos_translation(self):
-        """Resolve (and install if needed) Argos package for source→target language pair."""
+        """Resolve (and install if needed) Argos package for the current language pair."""
         import argostranslate.package
         import argostranslate.translate
 
@@ -142,7 +185,7 @@ class TextTranslator:
         if translation:
             return translation
 
-        logger.info(f"Installing Argos package: {source_code} → {target_code}")
+        logger.info("Installing Argos package: %s -> %s", source_code, target_code)
         argostranslate.package.update_package_index()
         available_packages = argostranslate.package.get_available_packages()
         package_to_install = next(
@@ -155,7 +198,7 @@ class TextTranslator:
         )
         if package_to_install is None:
             raise RuntimeError(
-                f"Argos Translate package not found for {source_code} → {target_code}"
+                f"Argos Translate package not found for {source_code} -> {target_code}"
             )
 
         download_path = package_to_install.download()
@@ -164,26 +207,28 @@ class TextTranslator:
         translation = _find_translation()
         if translation is None:
             raise RuntimeError(
-                f"Failed to initialize Argos package {source_code} → {target_code} after install"
+                f"Failed to initialize Argos package {source_code} -> {target_code} after install"
             )
         return translation
 
     def _init_argos(self):
-        """Initialize Argos Translate backend (offline)."""
+        """Initialize Argos Translate backend."""
         try:
             self._argos_source = _normalize_argos_code(self._source_lang_code)
             self._argos_translation = self._resolve_argos_translation()
             self._translator = self._argos_translation
             self._engine_name = TRANSLATE_ENGINE_ARGOS
             logger.info(
-                f"Argos Translate initialized: {self._argos_source} → {_normalize_argos_code(self._argos_target)}"
+                "Argos Translate initialized: %s -> %s",
+                self._argos_source,
+                _normalize_argos_code(self._argos_target),
             )
         except ImportError:
             logger.error("argostranslate not installed. Run: pip install argostranslate")
             raise
 
     def _init_openai(self):
-        """Initialize OpenAI backend if enabled + configured."""
+        """Initialize OpenAI backend if enabled and configured."""
         if not OPENAI_ENABLED:
             raise RuntimeError("OpenAI translator is disabled in config.py")
         if not os.getenv("OPENAI_API_KEY"):
@@ -198,7 +243,7 @@ class TextTranslator:
         self._openai_ready = True
         self._translator = self._openai_client
         self._engine_name = TRANSLATE_ENGINE_OPENAI
-        logger.info(f"OpenAI Translate initialized (model={OPENAI_MODEL})")
+        logger.info("OpenAI Translate initialized (model=%s)", OPENAI_MODEL)
 
     def _ensure_engine_ready(self, engine: str):
         if engine == TRANSLATE_ENGINE_GOOGLE:
@@ -218,6 +263,83 @@ class TextTranslator:
 
     def _translate_argos(self, text: str) -> str:
         return self._argos_translation.translate(text)
+
+    def _is_chinese_target(self) -> bool:
+        return self._google_target.lower().startswith("zh") or _normalize_argos_code(self._argos_target) == "zh"
+
+    @staticmethod
+    def _normalize_source_text(text: str) -> str:
+        normalized = " ".join(text.strip().split())
+        normalized = LEADING_FILLER_PATTERN.sub("", normalized)
+        return normalized.strip(" ,.-")
+
+    @staticmethod
+    def _source_looks_question(text: str) -> bool:
+        stripped = text.strip()
+        if not stripped:
+            return False
+        if stripped.endswith("?"):
+            return True
+        first_word_match = re.search(r"[A-Za-z']+", stripped.lower())
+        first_word = first_word_match.group(0) if first_word_match else ""
+        return first_word in QUESTION_START_WORDS
+
+    def _polish_translation(self, source_text: str, translated: str, is_final: bool) -> str:
+        polished = " ".join(translated.strip().split())
+        if not polished:
+            return polished
+
+        if not self._is_chinese_target():
+            return polished
+
+        punctuation_map = str.maketrans(
+            {
+                ",": "\uff0c",
+                ".": "\u3002",
+                "?": "\uff1f",
+                "!": "\uff01",
+                ";": "\uff1b",
+                ":": "\uff1a",
+            }
+        )
+        polished = polished.translate(punctuation_map)
+        polished = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])", "", polished)
+        polished = re.sub(r"\s+([\u3001\uff0c\u3002\uff01\uff1f\uff1b\uff1a])", r"\1", polished)
+        polished = re.sub(r"([\uff08\u3010\u201c\u2018])\s+", r"\1", polished)
+        polished = re.sub(r"\s+([\uff09\u3011\u201d\u2019])", r"\1", polished)
+        polished = re.sub(
+            r"(\d+)\s*\u5206\u949f\s*(\d+)\s*\u79d2",
+            lambda m: f"{m.group(1)}\u5206{m.group(2)}\u79d2",
+            polished,
+        )
+        polished = re.sub(
+            r"(\d+)\s*\u5206\s*(\d+)\s*\u79d2",
+            lambda m: f"{m.group(1)}\u5206{m.group(2)}\u79d2",
+            polished,
+        )
+        polished = re.sub(
+            r"(\d+)\s*\u5206\u949f",
+            lambda m: f"{m.group(1)}\u5206\u949f",
+            polished,
+        )
+        polished = re.sub(
+            r"(\d+)\s*\u79d2",
+            lambda m: f"{m.group(1)}\u79d2",
+            polished,
+        )
+        polished = re.sub(r"([\uff0c\u3002\uff01\uff1f\uff1b\uff1a]){2,}", lambda m: m.group(0)[-1], polished)
+
+        normalized_source = self._normalize_source_text(source_text)
+        if normalized_source != source_text.strip():
+            for prefix in CHINESE_FILLER_PREFIXES:
+                if polished.startswith(prefix):
+                    polished = polished[len(prefix):].lstrip()
+                    break
+
+        if is_final and polished and polished[-1] not in "\u3002\uff01\uff1f\u2026":
+            polished += "\uff1f" if self._source_looks_question(normalized_source) else "\u3002"
+
+        return polished
 
     def _translate_openai(
         self,
@@ -283,18 +405,7 @@ class TextTranslator:
         is_final: bool = True,
         engine_preference: Optional[str] = None,
     ) -> TranslationOutcome:
-        """
-        Translate text with fallback chain support.
-        
-        Args:
-            text: source text
-            context_window: optional context override
-            is_final: final segment or partial segment
-            engine_preference: optional engine override for current call
-            
-        Returns:
-            TranslationOutcome, always populated with text.
-        """
+        """Translate text with fallback chain support."""
         if not text or not text.strip():
             return TranslationOutcome(
                 text="",
@@ -303,6 +414,7 @@ class TextTranslator:
             )
 
         text = text.strip()
+        normalized_text = self._normalize_source_text(text) or text
 
         with self._lock:
             preferred_engine = engine_preference or self._engine_name
@@ -318,23 +430,36 @@ class TextTranslator:
                     self._ensure_engine_ready(engine)
 
                     if engine == TRANSLATE_ENGINE_GOOGLE:
-                        translated = self._translate_google(text)
+                        translated = self._translate_google(normalized_text)
                     elif engine == TRANSLATE_ENGINE_ARGOS:
-                        translated = self._translate_argos(text)
+                        translated = self._translate_argos(normalized_text)
                     else:
-                        translated = self._translate_openai(text, merged_context, is_final=is_final)
+                        translated = self._translate_openai(
+                            normalized_text,
+                            merged_context,
+                            is_final=is_final,
+                        )
 
+                    translated = self._polish_translation(
+                        normalized_text,
+                        translated,
+                        is_final=is_final,
+                    )
                     if not translated:
                         raise RuntimeError("Empty translation result")
 
                     elapsed_ms = (time.time() - start) * 1000.0
                     fallback_used = engine != preferred_engine
                     if is_final:
-                        self._context_window.append(text)
+                        self._context_window.append(normalized_text)
 
                     logger.debug(
-                        f"Translated [{preferred_engine}->{engine}] in {elapsed_ms:.1f}ms: "
-                        f"'{text[:50]}' → '{translated[:50]}'"
+                        "Translated [%s->%s] in %.1fms: '%s' -> '%s'",
+                        preferred_engine,
+                        engine,
+                        elapsed_ms,
+                        normalized_text[:50],
+                        translated[:50],
                     )
                     return TranslationOutcome(
                         text=translated,
@@ -347,7 +472,7 @@ class TextTranslator:
                 except Exception as exc:
                     error_text = f"{engine}: {exc}"
                     errors.append(error_text)
-                    logger.warning(f"Translation engine failed ({error_text})")
+                    logger.warning("Translation engine failed (%s)", error_text)
 
             elapsed_ms = (time.time() - start) * 1000.0
             return TranslationOutcome(
@@ -364,7 +489,7 @@ class TextTranslator:
         with self._lock:
             if engine == self._engine_name:
                 return
-            logger.info(f"Switching translation engine: {self._engine_name} → {engine}")
+            logger.info("Switching translation engine: %s -> %s", self._engine_name, engine)
             self._init_engine(engine)
 
     def change_target_language(self, lang_name: str):
@@ -374,21 +499,23 @@ class TextTranslator:
                 return
             codes = TARGET_LANGUAGES.get(lang_name)
             if not codes:
-                logger.error(f"Unknown target language: {lang_name}")
+                logger.error("Unknown target language: %s", lang_name)
                 return
             self._target_lang_name = lang_name
             self._google_target = codes[0]
             self._argos_target = codes[1]
-            logger.info(f"Target language changed to: {lang_name} ({codes[0]})")
-            # Re-initialize current engine with new target
+            logger.info("Target language changed to: %s (%s)", lang_name, codes[0])
             self._init_engine(self._engine_name)
 
     def change_source_language(self, source_lang: Optional[str]):
-        """Change source language for language-pair specific engines (Argos/OpenAI prompting)."""
+        """Change source language for language-pair specific engines."""
         with self._lock:
             self._source_lang_code = source_lang
             self._argos_source = _normalize_argos_code(source_lang)
-            logger.info(f"Source language changed to: {source_lang if source_lang else 'auto'}")
+            logger.info(
+                "Source language changed to: %s",
+                source_lang if source_lang else "auto",
+            )
             if self._engine_name == TRANSLATE_ENGINE_ARGOS:
                 self._init_argos()
 

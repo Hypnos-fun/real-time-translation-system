@@ -345,6 +345,11 @@ class VoiceActivityDetector:
         self.min_silence_duration_ms = min_silence_duration_ms
         self._min_silence_samples = int(self.sample_rate * min_silence_duration_ms / 1000)
 
+    def set_max_segment_duration(self, max_segment_duration_ms: int):
+        """Update maximum segment duration before forced flush."""
+        self.max_segment_duration_ms = max_segment_duration_ms
+        self._max_segment_samples = int(self.sample_rate * max_segment_duration_ms / 1000)
+
     def peek_current_speech(self, max_seconds: Optional[float] = None) -> Optional[np.ndarray]:
         """
         Peek currently buffered speech audio without resetting internal state.

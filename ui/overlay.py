@@ -25,6 +25,7 @@ class SubtitleOverlay(QWidget):
     """Always-on-top subtitle overlay with drag/resize interactions."""
 
     EDGE_SIZE = 14
+    SUBTITLE_LINE_SOFT_LIMIT = 18
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -179,15 +180,53 @@ class SubtitleOverlay(QWidget):
             highlight.setColorAt(0.7, QColor(79, 140, 255, min(alpha // 5, 18)))
             highlight.setColorAt(1.0, QColor(255, 255, 255, 0))
             painter.setPen(QPen(QBrush(highlight), 1))
-            painter.drawLine(20, 2, self.width() - 20, 2)
+        painter.drawLine(20, 2, self.width() - 20, 2)
 
         painter.end()
+
+    @staticmethod
+    def _contains_cjk(text: str) -> bool:
+        return any("\u4e00" <= char <= "\u9fff" for char in text)
+
+    @classmethod
+    def _format_subtitle_html(cls, text: str) -> str:
+        if not text:
+            return ""
+        if "\n" in text:
+            return html.escape(text).replace("\n", "<br>")
+
+        compact_text = "".join(text.split())
+        if not compact_text or not cls._contains_cjk(compact_text):
+            return html.escape(text)
+        if len(compact_text) <= cls.SUBTITLE_LINE_SOFT_LIMIT + 2:
+            return html.escape(compact_text)
+
+        midpoint = len(compact_text) // 2
+        break_candidates = [
+            idx + 1
+            for idx, char in enumerate(compact_text[:-1])
+            if char in "，。！？；：、"
+        ]
+        split_at = None
+        if break_candidates:
+            split_at = min(break_candidates, key=lambda pos: abs(pos - midpoint))
+
+        min_split = max(6, cls.SUBTITLE_LINE_SOFT_LIMIT // 2)
+        max_split = len(compact_text) - min_split
+        if split_at is None or split_at < min_split or split_at > max_split:
+            split_at = min(cls.SUBTITLE_LINE_SOFT_LIMIT, len(compact_text) - 1)
+
+        first_line = compact_text[:split_at].rstrip()
+        second_line = compact_text[split_at:].lstrip()
+        if not second_line:
+            return html.escape(first_line)
+        return f"{html.escape(first_line)}<br>{html.escape(second_line)}"
 
     def update_subtitle(self, chinese_text: str, is_partial: bool = False):
         self._current_subtitle = chinese_text
         color = "rgba(224, 232, 245, 0.76)" if is_partial else "#EEF2F8"
         self._subtitle_label.setText(
-            f'<span style="color:{color};">{html.escape(chinese_text)}</span>'
+            f'<span style="color:{color};">{self._format_subtitle_html(chinese_text)}</span>'
         )
 
         if not self.isVisible():

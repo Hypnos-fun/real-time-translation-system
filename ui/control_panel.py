@@ -3,6 +3,7 @@
 高级 UI，毛玻璃卡片，渐变高光，实时转录日志。
 """
 
+import html
 import logging
 import threading
 import time
@@ -61,6 +62,10 @@ class GlowSeparator(QFrame):
 class ControlPanel(QMainWindow):
     """主控制面板窗口"""
     RESPONSIVE_BREAKPOINT = 1080
+    SELF_CHECK_INPUT_STARTUP_SEC = 1.5
+    SELF_CHECK_LOOPBACK_STARTUP_SEC = 5.0
+    SELF_CHECK_SAMPLE_WINDOW_SEC = 2.0
+    SELF_CHECK_QUEUE_TIMEOUT_SEC = 0.12
     self_check_done = Signal(object)
 
     def __init__(self):
@@ -86,6 +91,9 @@ class ControlPanel(QMainWindow):
         self._audio_level_history = deque(maxlen=100)
         self._vad_state_history = deque(maxlen=100)
         self._segment_quality_history = deque(maxlen=30)
+        self._pending_log_originals = deque()
+        self._pending_log_originals_by_segment: dict[int, str] = {}
+        self._use_structured_final_pairing = False
         self._self_check_running = False
         self._metric_labels: dict[str, QLabel] = {}
         self._metric_values: dict[str, QLabel] = {}
@@ -683,6 +691,7 @@ class ControlPanel(QMainWindow):
             self._engine_info.setText(trans("engine_info"))
         else:
             self._engine_info.setText(trans("engine_info_openai_disabled"))
+        self._refresh_devices()
         self._populate_translate_engines()
         self._compact_settings_title.setText(trans("settings_panel_title"))
         self._refresh_latency_profiles()
@@ -751,6 +760,13 @@ class ControlPanel(QMainWindow):
         self._pipeline.original_text.connect(self._on_original_text)
         self._pipeline.subtitle_partial.connect(self._on_subtitle_partial)
         self._pipeline.original_partial.connect(self._on_original_partial)
+        segment_finalized = getattr(self._pipeline, "segment_finalized", None)
+        if segment_finalized is not None:
+            segment_finalized.connect(self._on_segment_finalized)
+        subtitle_finalized = getattr(self._pipeline, "subtitle_finalized", None)
+        if subtitle_finalized is not None:
+            subtitle_finalized.connect(self._on_subtitle_finalized)
+            self._use_structured_final_pairing = True
         self._pipeline.engine_fallback.connect(self._on_engine_fallback)
         self._pipeline.metrics_updated.connect(self._on_metrics_updated)
         self._pipeline.status_changed.connect(self._on_status_changed)
@@ -779,17 +795,26 @@ class ControlPanel(QMainWindow):
 
     def _refresh_devices(self):
         """刷新音频设备列表。"""
+        current_data = self._device_combo.currentData()
         self._device_combo.clear()
         devices = get_audio_devices()
         self._devices = devices
 
         mic_devices = [d for d in devices if not d["is_loopback"]]
-        loopback_devices = [d for d in devices if d["is_loopback"]]
+        loopback_devices = sorted(
+            (d for d in devices if d["is_loopback"]),
+            key=lambda d: (not bool(d.get("is_default")), str(d.get("name", "")).lower()),
+        )
 
         if loopback_devices:
             for dev in loopback_devices:
+                default_suffix = (
+                    f" [{trans('default_device_tag')}]"
+                    if dev.get("is_default")
+                    else ""
+                )
                 self._device_combo.addItem(
-                    f"🔊  {dev['name']}",
+                    f"🔊  {dev['name']}{default_suffix}",
                     userData=(dev["index"], True),
                 )
 
@@ -799,10 +824,71 @@ class ControlPanel(QMainWindow):
                 userData=(dev["index"], False),
             )
 
-        if loopback_devices:
+        restored_index = -1
+        if current_data is not None:
+            for i in range(self._device_combo.count()):
+                if self._device_combo.itemData(i) == current_data:
+                    restored_index = i
+                    break
+
+        if restored_index >= 0:
+            self._device_combo.setCurrentIndex(restored_index)
+        elif loopback_devices:
             self._device_combo.setCurrentIndex(0)
         elif devices:
             self._device_combo.setCurrentIndex(0)
+
+    @staticmethod
+    def _english_model_variant(model_name: str) -> str:
+        if model_name.endswith(".en"):
+            return model_name
+        candidate = f"{model_name}.en"
+        return candidate if candidate in WHISPER_MODEL_SIZES else model_name
+
+    @staticmethod
+    def _multilingual_model_variant(model_name: str) -> str:
+        if model_name.endswith(".en"):
+            candidate = model_name[:-3]
+            if candidate in WHISPER_MODEL_SIZES:
+                return candidate
+        return model_name
+
+    def _sync_model_to_source_language(
+        self,
+        lang_name: str,
+        *,
+        apply_runtime: bool,
+        announce: bool,
+    ) -> str:
+        current_model = self._model_combo.currentText()
+        if not current_model:
+            return current_model
+
+        target_model = (
+            self._english_model_variant(current_model)
+            if lang_name == "English"
+            else self._multilingual_model_variant(current_model)
+        )
+        if target_model == current_model:
+            return current_model
+
+        self._model_combo.blockSignals(True)
+        self._model_combo.setCurrentText(target_model)
+        self._model_combo.blockSignals(False)
+
+        if apply_runtime and self._pipeline and self._is_initialized:
+            self._pipeline.change_model(target_model)
+
+        if announce:
+            msg = trans("model_auto_switched", model=target_model, lang=lang_name)
+            system_tag = trans("system")
+            self._log_text.append(
+                f'<span style="color: {COLORS["cyan"]}; font-weight: 700;">{system_tag}</span>'
+                f'<span style="color: {COLORS["text_muted"]};"> 路 </span>'
+                f'<span style="color: {COLORS["text_secondary"]};">{msg}</span>'
+            )
+
+        return target_model
 
     @staticmethod
     def _classify_signal(avg_rms: float, max_rms: float, vad_ratio: float) -> str:
@@ -866,15 +952,30 @@ class ControlPanel(QMainWindow):
 
         try:
             capture.start()
-            deadline = time.time() + 3.0
-            while time.time() < deadline:
+            startup_deadline = time.time() + (
+                self.SELF_CHECK_LOOPBACK_STARTUP_SEC
+                if is_loopback
+                else self.SELF_CHECK_INPUT_STARTUP_SEC
+            )
+            analysis_deadline = None
+
+            while True:
+                now = time.time()
+                if analysis_deadline is None:
+                    if now >= startup_deadline:
+                        break
+                elif now >= analysis_deadline:
+                    break
+
                 try:
-                    chunk = q.get(timeout=0.12)
+                    chunk = q.get(timeout=self.SELF_CHECK_QUEUE_TIMEOUT_SEC)
                 except Empty:
                     continue
 
                 if len(chunk) == 0:
                     continue
+                if analysis_deadline is None:
+                    analysis_deadline = time.time() + self.SELF_CHECK_SAMPLE_WINDOW_SEC
                 rms = float(np.sqrt(np.mean(np.square(chunk.astype(np.float32)))))
                 levels.append(rms)
                 # Lightweight speech activity estimate for self-check:
@@ -949,7 +1050,13 @@ class ControlPanel(QMainWindow):
             if data is not None:
                 device_index, is_loopback = data
 
-        model_size = self._model_combo.currentText()
+        source_lang_name = self._src_lang_combo.currentText()
+        source_lang = SOURCE_LANGUAGES.get(source_lang_name)
+        model_size = self._sync_model_to_source_language(
+            source_lang_name,
+            apply_runtime=False,
+            announce=False,
+        ) or self._model_combo.currentText()
         translate_engine = self._translate_combo.currentData()
         if translate_engine == "__openai_disabled__":
             self._on_error(trans("openai_not_ready"))
@@ -959,10 +1066,7 @@ class ControlPanel(QMainWindow):
         target_lang = self._lang_combo.currentText()
         latency_profile = self._latency_combo.currentData()
         vad_mode = self._vad_mode_combo.currentData() or VAD_MODE_DEFAULT
-        
-        # Get source language whisper code from dict
-        source_lang_name = self._src_lang_combo.currentText()
-        source_lang = SOURCE_LANGUAGES.get(source_lang_name)
+
         self._runtime_profile_key = latency_profile or LATENCY_PROFILE_DEFAULT
         self._runtime_engine = translate_engine
         self._runtime_vad_mode = vad_mode
@@ -979,6 +1083,8 @@ class ControlPanel(QMainWindow):
         self._runtime_short_fragment_ratio = 0.0
         self._audio_level_history.clear()
         self._segment_quality_history.clear()
+        self._pending_log_originals.clear()
+        self._pending_log_originals_by_segment.clear()
         self._refresh_runtime_metrics()
 
         self._start_btn.setEnabled(False)
@@ -1046,6 +1152,8 @@ class ControlPanel(QMainWindow):
         self._runtime_short_fragment_ratio = 0.0
         self._audio_level_history.clear()
         self._segment_quality_history.clear()
+        self._pending_log_originals.clear()
+        self._pending_log_originals_by_segment.clear()
         self._refresh_runtime_metrics()
         # Re-enable controls immediately
         self._start_btn.setEnabled(True)
@@ -1080,73 +1188,88 @@ class ControlPanel(QMainWindow):
     @Slot(str)
     def _on_subtitle_ready(self, text: str):
         """处理中文字幕"""
+        if self._use_structured_final_pairing:
+            return
         self._overlay.update_subtitle(text, is_partial=False)
-        self._log_text.append(
-            f'<span style="color: {COLORS["accent_light"]}; font-weight: 700;">{trans("chinese")}</span>'
-            f'<span style="color: {COLORS["text_muted"]};"> 路 </span>'
-            f'<span style="color: {COLORS["text_primary"]};">{text}</span>'
-        )
-        self._log_text.ensureCursorVisible()
+        original_text = self._pending_log_originals.popleft() if self._pending_log_originals else ""
+        self._append_bilingual_log_pair(original_text, text)
 
     @Slot(str)
     def _on_original_text(self, text: str):
         """处理英文原文"""
         self._overlay.update_original(text, is_partial=False)
-        self._log_text.append(
-            f'<span style="color: {COLORS["cyan"]}; font-weight: 700;">{trans("english")}</span>'
-            f'<span style="color: {COLORS["text_muted"]};"> 路 </span>'
-            f'<span style="color: {COLORS["text_secondary"]};">{text}</span>'
-        )
-        self._log_text.ensureCursorVisible()
+        if not self._use_structured_final_pairing:
+            self._pending_log_originals.append(text)
+
+    @Slot(object)
+    def _on_segment_finalized(self, event):
+        """缓存带 segment_id 的最终原文，避免最终日志错配。"""
+        text = getattr(event, "text", "") if event else ""
+        segment_id = getattr(event, "segment_id", None) if event else None
+        if not text or not isinstance(segment_id, int):
+            return
+        self._pending_log_originals_by_segment[segment_id] = text
+        if len(self._pending_log_originals_by_segment) > 32:
+            oldest_segment = min(self._pending_log_originals_by_segment)
+            self._pending_log_originals_by_segment.pop(oldest_segment, None)
+
+    @Slot(object)
+    def _on_subtitle_finalized(self, event):
+        """按 segment_id 严格配对最终中文，避免英中日志串位。"""
+        text = getattr(event, "text", "") if event else ""
+        if not text:
+            return
+
+        self._overlay.update_subtitle(text, is_partial=False)
+
+        segment_id = getattr(event, "segment_id", None) if event else None
+        original_text = ""
+        if isinstance(segment_id, int):
+            original_text = self._pending_log_originals_by_segment.pop(segment_id, "")
+        if not original_text and self._pending_log_originals:
+            original_text = self._pending_log_originals.popleft()
+
+        self._append_bilingual_log_pair(original_text, text)
 
     @Slot(object)
     def _on_subtitle_partial(self, event):
         """处理中文 partial 字幕"""
         if event and getattr(event, "text", ""):
             self._overlay.update_subtitle(event.text, is_partial=True)
-            # Show partial in log area with muted styling (rate-limited)
-            now_ms = int(time.time() * 1000)
-            if not hasattr(self, '_last_partial_log_ms'):
-                self._last_partial_log_ms = 0
-            if (now_ms - self._last_partial_log_ms) >= 500:
-                self._last_partial_log_ms = now_ms
-                self._update_partial_log_line(
-                    f'<span style="color: {COLORS["text_muted"]}; font-style: italic;">'
-                    f'🔄 {event.text}</span>'
-                )
 
     @Slot(object)
     def _on_original_partial(self, event):
         """处理英文 partial 原文"""
         if event and getattr(event, "text", ""):
             self._overlay.update_original(event.text, is_partial=True)
-            # Show partial in log area with muted styling (rate-limited)
-            now_ms = int(time.time() * 1000)
-            if not hasattr(self, '_last_partial_log_ms'):
-                self._last_partial_log_ms = 0
-            if (now_ms - self._last_partial_log_ms) >= 500:
-                self._last_partial_log_ms = now_ms
-                self._update_partial_log_line(
-                    f'<span style="color: {COLORS["text_muted"]}; font-style: italic;">'
-                    f'🔄 {event.text}</span>'
-                )
 
-    def _update_partial_log_line(self, html_text: str):
-        """Update (replace) the last partial line in the log to avoid spam."""
-        cursor = self._log_text.textCursor()
-        # Move to the end
-        from PySide6.QtGui import QTextCursor
-        cursor.movePosition(QTextCursor.MoveOperation.End)
-        # Check if the last block looks like a partial line (contains 🔄)
-        cursor.movePosition(QTextCursor.MoveOperation.StartOfBlock, QTextCursor.MoveMode.KeepAnchor)
-        selected = cursor.selectedText()
-        if '🔄' in selected:
-            # Replace the last partial line
-            cursor.removeSelectedText()
-            cursor.deletePreviousChar()  # remove the newline
-        cursor.movePosition(QTextCursor.MoveOperation.End)
-        self._log_text.setTextCursor(cursor)
+    def _append_log_html(self, html_text: str):
         self._log_text.append(html_text)
+        self._log_text.ensureCursorVisible()
+
+    def _append_bilingual_log_pair(self, original_text: str, translated_text: str):
+        original_html = (
+            f'<div style="margin-bottom: 4px;">'
+            f'<span style="color: {COLORS["cyan"]}; font-weight: 700;">{trans("english")}</span>'
+            f'<span style="color: {COLORS["text_muted"]};"> · </span>'
+            f'<span style="color: {COLORS["text_secondary"]};">{html.escape(original_text)}</span>'
+            f'</div>'
+            if original_text
+            else ""
+        )
+        translated_html = (
+            f'<div>'
+            f'<span style="color: {COLORS["accent_light"]}; font-weight: 700;">{trans("chinese")}</span>'
+            f'<span style="color: {COLORS["text_muted"]};"> · </span>'
+            f'<span style="color: {COLORS["text_primary"]};">{html.escape(translated_text)}</span>'
+            f'</div>'
+        )
+        self._append_log_html(
+            f'<div style="margin: 0 0 10px 0; padding: 8px 10px; '
+            f'border: 1px solid {COLORS["glass_border"]}; border-radius: 12px; '
+            f'background: rgba(255, 255, 255, 0.02);">'
+            f'{original_html}{translated_html}</div>'
+        )
 
     @Slot(object)
     def _on_metrics_updated(self, payload: object):
@@ -1355,6 +1478,16 @@ class ControlPanel(QMainWindow):
     @Slot(str)
     def _on_source_lang_changed(self, lang_name: str):
         """切换识别语言（源语言）"""
+        try:
+            self._sync_model_to_source_language(
+                lang_name,
+                apply_runtime=bool(self._pipeline and self._is_initialized),
+                announce=True,
+            )
+        except Exception as e:
+            self._on_error(trans("switch_failed", error=e))
+            return
+
         if self._pipeline and self._is_initialized:
             try:
                 code = SOURCE_LANGUAGES.get(lang_name)

@@ -49,7 +49,8 @@ PIPELINE_NO_VAD_SEMANTIC_TAIL_SEC = 2.8
 PIPELINE_FRAGMENT_MERGE_ENABLED = True
 PIPELINE_FRAGMENT_MAX_WORDS = 3
 PIPELINE_FRAGMENT_MAX_DURATION_SEC = 1.9
-PIPELINE_FRAGMENT_HOLD_MS = 1800
+PIPELINE_FRAGMENT_DANGLING_MAX_DURATION_SEC = 3.2
+PIPELINE_FRAGMENT_HOLD_MS = 900
 
 # -----------------------------
 # Loopback AGC
@@ -89,24 +90,26 @@ VAD_MODES = {
 LATENCY_PROFILE_LOW = "low_latency"
 LATENCY_PROFILE_BALANCED = "balanced"
 LATENCY_PROFILE_HIGH = "high_quality"
-LATENCY_PROFILE_DEFAULT = LATENCY_PROFILE_BALANCED
+LATENCY_PROFILE_DEFAULT = LATENCY_PROFILE_LOW
 
 LATENCY_PROFILES = {
     LATENCY_PROFILE_LOW: {
         "label_en": "Low Latency",
         "label_zh": "低延迟",
-        "partial_emit_ms": 300,
+        "partial_emit_ms": 220,
         "beam_size": 1,
-        "vad_min_silence_ms": 420,
-        "rolling_window_sec": 1.8,
+        "vad_min_silence_ms": 360,
+        "vad_max_segment_ms": 4200,
+        "rolling_window_sec": 1.4,
     },
     LATENCY_PROFILE_BALANCED: {
         "label_en": "Balanced",
         "label_zh": "均衡",
-        "partial_emit_ms": 350,
-        "beam_size": 3,
-        "vad_min_silence_ms": 650,
-        "rolling_window_sec": 2.5,
+        "partial_emit_ms": 320,
+        "beam_size": 2,
+        "vad_min_silence_ms": 560,
+        "vad_max_segment_ms": 5600,
+        "rolling_window_sec": 2.0,
     },
     LATENCY_PROFILE_HIGH: {
         "label_en": "High Quality",
@@ -114,6 +117,7 @@ LATENCY_PROFILES = {
         "partial_emit_ms": 800,
         "beam_size": 5,
         "vad_min_silence_ms": 900,
+        "vad_max_segment_ms": 7200,
         "rolling_window_sec": 4.0,
     },
 }
@@ -132,13 +136,13 @@ WHISPER_MODEL_SIZES = [
     "medium.en",
     "large-v3",
 ]
-WHISPER_DEFAULT_MODEL = "small"
+WHISPER_DEFAULT_MODEL = "base.en"
 WHISPER_LANGUAGE = "en"  # None = auto-detect
 WHISPER_BEAM_SIZE = 5
 WHISPER_BEST_OF = 5
 WHISPER_MIN_AUDIO_LENGTH_SEC = 1.0
 WHISPER_MAX_AUDIO_LENGTH_SEC = 10.0
-PIPELINE_PARTIAL_MIN_AUDIO_SEC = 0.4
+PIPELINE_PARTIAL_MIN_AUDIO_SEC = 0.3
 
 # -----------------------------
 # Translation settings

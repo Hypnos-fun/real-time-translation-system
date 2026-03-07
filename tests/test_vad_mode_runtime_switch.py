@@ -11,12 +11,16 @@ class _FakeVad:
     def __init__(self, *args, **kwargs):
         self.reset_calls = 0
         self.min_silence = None
+        self.max_segment = kwargs.get("max_segment_duration_ms")
 
     def reset(self):
         self.reset_calls += 1
 
     def set_min_silence_duration(self, ms):
         self.min_silence = ms
+
+    def set_max_segment_duration(self, ms):
+        self.max_segment = ms
 
 
 class TestVadModeRuntimeSwitch(unittest.TestCase):
@@ -54,6 +58,7 @@ class TestVadModeRuntimeSwitch(unittest.TestCase):
         self.assertTrue(start_called.is_set())
         self.assertEqual(start_args["device_index"], 123)
         self.assertTrue(start_args["is_loopback"])
+        self.assertIsNotNone(pipeline._vad.max_segment)
 
 
 if __name__ == "__main__":
